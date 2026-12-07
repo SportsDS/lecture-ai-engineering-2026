@@ -1,6 +1,8 @@
 # lambda/index.py
 import json
 import os
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 import boto3
 import re  # 正規表現モジュールをインポート
 from datetime import datetime, timedelta, timezone
@@ -144,6 +146,61 @@ def parse_request(event):
     return message, history
 
 
+_gemini_key = None
+
+
+def invoke_gemini(request_payload):
+    global _gemini_key
+    if _gemini_key is None:
+        parameter_name = os.environ["GEMINI_PARAMETER_NAME"]
+        _gemini_key = boto3.client("ssm").get_parameter(
+            Name=parameter_name, WithDecryption=True
+        )["Parameter"]["Value"]
+
+    contents = [
+        {
+            "role": "model" if message["role"] == "assistant" else "user",
+            "parts": message["content"],
+        }
+        for message in request_payload["messages"]
+    ]
+    config = request_payload["inferenceConfig"]
+    payload = {
+        "contents": contents,
+        "generationConfig": {
+            "maxOutputTokens": config["maxTokens"],
+            "temperature": config["temperature"],
+        },
+    }
+    request = Request(
+        f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL_ID}:generateContent",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "x-goog-api-key": _gemini_key},
+        method="POST",
+    )
+    try:
+        with urlopen(request, timeout=20) as response:
+            body = json.load(response)
+    except HTTPError as error:
+        raise RuntimeError(f"Gemini HTTP {error.code}") from None
+    except (URLError, TimeoutError):
+        raise RuntimeError("Gemini connection failed or timed out") from None
+
+    candidates = body.get("candidates") or [{}]
+    candidate = candidates[0]
+    parts = candidate.get("content", {}).get("parts", [])
+    text = "".join(part.get("text", "") for part in parts if not part.get("thought"))
+    usage = body.get("usageMetadata", {})
+    print("Gemini response metadata:", json.dumps({
+        "finishReason": candidate.get("finishReason"),
+        "promptTokenCount": usage.get("promptTokenCount"),
+        "candidatesTokenCount": usage.get("candidatesTokenCount"),
+    }))
+    if not text:
+        raise RuntimeError("Gemini returned no text")
+    return text
+
+
 def lambda_handler(event, context):
     try:
         # コンテキストから実行リージョンを取得し、クライアントを初期化
@@ -199,26 +256,29 @@ def lambda_handler(event, context):
             }
         }
 
-        # ensure_ascii=False：日本語を \uXXXX ではなく、読める文字のままログに書く
-        print("Calling Bedrock invoke_model API with payload:", json.dumps(request_payload, ensure_ascii=False))
+        if os.environ.get("GEMINI_PARAMETER_NAME"):
+            assistant_response = invoke_gemini(request_payload)
+        else:
+            # ensure_ascii=False：日本語を \uXXXX ではなく、読める文字のままログに書く
+            print("Calling Bedrock invoke_model API with payload:", json.dumps(request_payload, ensure_ascii=False))
 
-        # invoke_model APIを呼び出し（自分のアカウントで使えないときは、共有の Bedrock を使う）
-        response = invoke_bedrock(
-            modelId=MODEL_ID,
-            body=json.dumps(request_payload),
-            contentType="application/json"
-        )
+            # invoke_model APIを呼び出し（自分のアカウントで使えないときは、共有の Bedrock を使う）
+            response = invoke_bedrock(
+                modelId=MODEL_ID,
+                body=json.dumps(request_payload),
+                contentType="application/json"
+            )
 
-        # レスポンスを解析
-        response_body = json.loads(response['body'].read())
-        print("Bedrock response:", json.dumps(response_body, default=str, ensure_ascii=False))
+            # レスポンスを解析
+            response_body = json.loads(response['body'].read())
+            print("Bedrock response:", json.dumps(response_body, default=str, ensure_ascii=False))
 
-        # 応答の検証
-        if not response_body.get('output') or not response_body['output'].get('message') or not response_body['output']['message'].get('content'):
-            raise Exception("No response content from the model")
+            # 応答の検証
+            if not response_body.get('output') or not response_body['output'].get('message') or not response_body['output']['message'].get('content'):
+                raise Exception("No response content from the model")
 
-        # アシスタントの応答を取得
-        assistant_response = response_body['output']['message']['content'][0]['text']
+            # アシスタントの応答を取得
+            assistant_response = response_body['output']['message']['content'][0]['text']
 
         # アシスタントの応答を会話履歴に追加
         messages.append({
