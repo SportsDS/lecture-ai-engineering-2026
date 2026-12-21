@@ -83,6 +83,7 @@ resource "aws_lambda_function" "chat" {
 
   environment {
     variables = {
+      GEMINI_PARAMETER_NAME   = startswith(var.model_id, "gemini-") ? "/simplechat/day7/gemini-api-key" : ""
       MODEL_ID                = var.model_id
       SHARED_BEDROCK_ROLE_ARN = var.shared_bedrock_role_arn
     }
@@ -93,4 +94,18 @@ resource "aws_lambda_function" "chat" {
     aws_iam_role_policy.chat_lambda_bedrock,
     aws_cloudwatch_log_group.chat_lambda,
   ]
+}
+
+resource "aws_iam_role_policy" "chat_lambda_gemini" {
+  count = startswith(var.model_id, "gemini-") ? 1 : 0
+  name  = "read-gemini-api-key"
+  role  = aws_iam_role.chat_lambda.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = "ssm:GetParameter"
+      Resource = "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/simplechat/day7/gemini-api-key"
+    }]
+  })
 }
